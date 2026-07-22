@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# 2026 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 # Adapted from
@@ -25,6 +24,7 @@
 # limitations under the License.
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
+import math
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
@@ -51,7 +51,6 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import (
     FusedMoE,
     GateLinear,
-    RoutingMethodType,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
@@ -74,7 +73,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm_metax.customized.layers.sparse_attn_indexer.sparse_attn_indexer import (
-    SparseAttnIndexer
+    SparseAttnIndexer,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -84,7 +83,11 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    extract_layer_index,
+    sequence_parallel_chunk,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -109,9 +112,282 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 
-import vllm_metax.envs as mx_envs
-
 logger = init_logger(__name__)
+
+
+def _get_num_residual_streams(config: DeepseekV2Config | DeepseekV3Config) -> int:
+    num_streams = getattr(config, "num_residual_streams", None)
+    if num_streams is None and hasattr(config, "to_dict"):
+        num_streams = config.to_dict().get("num_residual_streams", 1)
+    return int(num_streams or 1)
+
+
+def _use_mhc(config: DeepseekV2Config | DeepseekV3Config) -> bool:
+    return _get_num_residual_streams(config) > 1
+
+
+def _expand_to_mhc_streams(
+    hidden_states: torch.Tensor,
+    num_streams: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Convert token embeddings [T, C] to mHC layout [T, 1, n*C]."""
+    if hidden_states.dim() == 3:
+        return hidden_states
+    num_tokens = hidden_states.shape[0]
+    stream_dim = hidden_size * num_streams
+    if hidden_states.shape[-1] == stream_dim:
+        return hidden_states.view(num_tokens, 1, stream_dim)
+    # [T, C] -> [T, 1, n, C] -> [T, 1, n*C]
+    # Use repeat (not expand) so streams are independent buffers.
+    return (
+        hidden_states.unsqueeze(1)
+        .unsqueeze(2)
+        .repeat(1, 1, num_streams, 1)
+        .reshape(num_tokens, 1, stream_dim)
+        .contiguous()
+    )
+
+
+def _to_mhc_stream_tensor(
+    hidden_states: torch.Tensor,
+    num_streams: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Normalize hidden states to mHC layout [T, 1, n*C]."""
+    num_tokens = hidden_states.shape[0]
+    stream_dim = num_streams * hidden_size
+    if hidden_states.dim() == 3:
+        if hidden_states.shape[-1] == hidden_size:
+            return hidden_states.reshape(num_tokens, 1, stream_dim)
+        if hidden_states.shape[1] == 1 and hidden_states.shape[-1] == stream_dim:
+            return hidden_states
+    if hidden_states.dim() == 2 and hidden_states.shape[-1] == stream_dim:
+        return hidden_states.view(num_tokens, 1, stream_dim)
+    raise ValueError(
+        "Unexpected mHC hidden state shape "
+        f"{tuple(hidden_states.shape)} for num_streams={num_streams}, "
+        f"hidden_size={hidden_size}"
+    )
+
+
+def _contract_mhc_streams(
+    hidden_states: torch.Tensor,
+    num_streams: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Fallback collapse: mean over streams."""
+    stream_states = _to_mhc_stream_tensor(hidden_states, num_streams, hidden_size)
+    num_tokens = stream_states.shape[0]
+    return stream_states.view(num_tokens, num_streams, hidden_size).mean(dim=1)
+
+
+def _contract_mhc_output(
+    hidden_states: torch.Tensor,
+    num_streams: int,
+    hidden_size: int,
+    contract_module: "mHCModule | None",
+) -> torch.Tensor:
+    """Collapse n-stream states to [T, C] before final RMSNorm/lm_head."""
+    if contract_module is None:
+        return _contract_mhc_streams(hidden_states, num_streams, hidden_size)
+
+    stream_states = _to_mhc_stream_tensor(hidden_states, num_streams, hidden_size)
+    h_pre, _, _ = contract_module.compute_mappings(stream_states)
+    return contract_module.aggregate(stream_states, h_pre).reshape(
+        stream_states.shape[0], hidden_size
+    )
+
+
+def _is_mhc_weight(name: str) -> bool:
+    return ".attn_hc." in name or ".ffn_hc." in name
+
+
+def _normalize_weight_name(name: str) -> str:
+    if name.startswith("model."):
+        return name[len("model.") :]
+    return name
+
+
+def _resolve_mhc_param_name(
+    name: str, params_dict: dict[str, nn.Parameter]
+) -> str | None:
+    if name in params_dict:
+        return name
+    # Backward compatibility if an older build still used mapping_proj.weight.
+    if ".mapping_weight" in name:
+        legacy = name.replace(".mapping_weight", ".mapping_proj.weight")
+        if legacy in params_dict:
+            return legacy
+    return None
+
+
+def _load_mhc_split_bias(
+    name: str,
+    loaded_weight: torch.Tensor,
+    param: nn.Parameter,
+    num_streams: int,
+) -> None:
+    bias = param.data
+    weight = loaded_weight.reshape(-1)
+    n = num_streams
+    if name.endswith(".bias_pre"):
+        bias[:n].copy_(weight)
+    elif name.endswith(".bias_post"):
+        bias[n : 2 * n].copy_(weight)
+    elif name.endswith(".bias_res"):
+        bias[2 * n :].copy_(weight)
+
+
+class SinkhornKnopp(nn.Module):
+    eps = 1e-6
+
+    def _sinkhorn_normalize(
+        self, matrix: torch.Tensor, num_iterations: int
+    ) -> torch.Tensor:
+        for _ in range(num_iterations):
+            matrix = matrix / (matrix.sum(dim=-1, keepdim=True) + SinkhornKnopp.eps)
+            matrix = matrix / (matrix.sum(dim=-2, keepdim=True) + SinkhornKnopp.eps)
+        return matrix
+
+    def forward(
+        self, h_res_logits: torch.Tensor, num_iterations: int
+    ) -> torch.Tensor:
+        matrix_init = torch.exp(
+            h_res_logits - h_res_logits.max(dim=-1, keepdim=True).values
+        )
+        return self._sinkhorn_normalize(matrix_init, num_iterations)
+
+
+class mHCModule(nn.Module):
+    def __init__(self, config: DeepseekV2Config | DeepseekV3Config, layer_number: int):
+        super().__init__()
+        self.config = config
+        self.layer_number = layer_number
+
+        self.n = _get_num_residual_streams(config)
+        self.hidden_size = config.hidden_size
+        self.sinkhorn_iterations = getattr(config, "mhc_sinkhorn_iterations", 20)
+        self.h_res_clamp_min = getattr(config, "mhc_h_res_clamp_min", -30)
+        self.h_res_clamp_max = getattr(config, "mhc_h_res_clamp_max", 30)
+
+        # Match checkpoint param name: attn_hc.mapping_weight
+        self.mapping_weight = nn.Parameter(
+            torch.empty(
+                self.n * self.n + 2 * self.n,
+                self.n * self.hidden_size,
+            )
+        )
+
+        init_alpha = getattr(config, "mhc_init_gating_factor", 0.01)
+        self.alpha_pre = nn.Parameter(torch.full((1,), init_alpha))
+        self.alpha_post = nn.Parameter(torch.full((1,), init_alpha))
+        self.alpha_res = nn.Parameter(torch.full((1,), init_alpha))
+        self.bias = nn.Parameter(torch.zeros(self.n * self.n + 2 * self.n))
+        self.norm_eps = 1e-6
+
+    def _projection_and_get_norm(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n_channels = x.shape[-1]
+        scale = x.norm(dim=-1, keepdim=True) / math.sqrt(n_channels)
+        scale = 1.0 / (scale + self.norm_eps)
+        return torch.nn.functional.linear(x, self.mapping_weight), scale
+
+    def _compute_h(
+        self, proj: torch.Tensor, scale: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        alpha = torch.cat(
+            [
+                self.alpha_pre.expand(self.n),
+                self.alpha_post.expand(self.n),
+                self.alpha_res.expand(self.n * self.n),
+            ],
+            dim=-1,
+        )
+        h = scale * proj * alpha + self.bias
+        h_pre = h[..., : self.n].sigmoid()
+        h_post = h[..., self.n : 2 * self.n].sigmoid() * 2
+        h_res = h[..., 2 * self.n :]
+        return h_pre, h_post, h_res
+
+    def compute_mappings(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        seq_len, batch_size, _ = x.shape
+        proj, scale = self._projection_and_get_norm(x)
+        h_pre, h_post, h_res = self._compute_h(proj, scale)
+        h_res = h_res.clamp(min=self.h_res_clamp_min, max=self.h_res_clamp_max)
+        h_res = SinkhornKnopp()(
+            h_res.view(seq_len, batch_size, self.n, self.n),
+            self.sinkhorn_iterations,
+        )
+        return h_pre, h_post, h_res
+
+    def _apply_h_post(self, x: torch.Tensor, h_post: torch.Tensor) -> torch.Tensor:
+        seq_len, batch_size, _ = h_post.shape
+        if x.dim() == 1:
+            channels = x.shape[0]
+            x_expanded = x.unsqueeze(0).unsqueeze(0).unsqueeze(0).expand(
+                seq_len, batch_size, 1, channels
+            )
+        else:
+            channels = x.shape[-1]
+            x_expanded = x.unsqueeze(2)
+        result = h_post.unsqueeze(-1) * x_expanded
+        return result.view(seq_len, batch_size, self.n * channels)
+
+    def aggregate(self, x: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:
+        seq_len, batch_size, _ = x.shape
+        x_streams = x.view(seq_len, batch_size, self.n, self.hidden_size)
+        return (x_streams * h_pre.unsqueeze(-1)).sum(dim=2)
+
+    def apply_h_res(self, h_res: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        seq_len, batch_size, _ = residual.shape
+        h_res_batched = h_res.view(seq_len * batch_size, self.n, self.n)
+        residual_batched = residual.view(
+            seq_len, batch_size, self.n, self.hidden_size
+        ).view(seq_len * batch_size, self.n, self.hidden_size)
+        mixed = torch.bmm(h_res_batched, residual_batched)
+        return mixed.view(seq_len, batch_size, self.n * self.hidden_size)
+
+    def forward(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h_pre, h_post, h_res = self.compute_mappings(hidden_states)
+        aggregated = self.aggregate(hidden_states, h_pre)
+        return aggregated, h_res, h_post
+
+    def fused_h_res_h_post_bda_inference(
+        self,
+        h_res: torch.Tensor,
+        original_residual: torch.Tensor,
+        h_post: torch.Tensor,
+        layer_output_with_bias: tuple[torch.Tensor, torch.Tensor | None],
+    ) -> torch.Tensor:
+        x, bias = layer_output_with_bias
+        mixed = self.apply_h_res(h_res, original_residual)
+        x_expanded = self._apply_h_post(x, h_post)
+        bias_expanded = (
+            self._apply_h_post(bias, h_post) if bias is not None else None
+        )
+        return self.get_bias_dropout_add((x_expanded, bias_expanded), mixed, 0.0)
+
+    def get_bias_dropout_add(
+        self,
+        x_with_bias: tuple[torch.Tensor, torch.Tensor | None],
+        residual: torch.Tensor,
+        prob: float,
+    ) -> torch.Tensor:
+        x, bias = x_with_bias
+        if x.dtype != residual.dtype:
+            x = x.to(residual.dtype)
+            if bias is not None:
+                bias = bias.to(residual.dtype)
+        out = torch.nn.functional.dropout(x, p=prob, inplace=False)
+        if bias is not None:
+            out = out + bias
+        return out + residual
 
 
 class DeepseekAttention(nn.Module):
@@ -300,6 +576,15 @@ class DeepseekV2MoE(nn.Module):
         self.is_fusion_moe_shared_experts_enabled = (
             rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
         )
+        if (
+            self.is_rocm_aiter_moe_enabled
+            and self.gate.e_score_correction_bias is not None
+        ):
+            # AITER biased_grouped_topk requires the correction bias dtype to
+            # match the router logits. Keep DeepSeek's correction bias in fp32
+            # by requesting fp32 router logits for this routing path.
+            self.gate.set_out_dtype(torch.float32)
+
         if config.n_shared_experts is None or self.is_fusion_moe_shared_experts_enabled:
             self.shared_experts = None
         else:
@@ -339,26 +624,9 @@ class DeepseekV2MoE(nn.Module):
             n_shared_experts=config.n_shared_experts
             if self.is_fusion_moe_shared_experts_enabled
             else None,
+            router_logits_dtype=self.gate.out_dtype,
         )
 
-        # NOTE(rob): this is a hack until we finish off the PR for
-        # merging TRTLLM kernels into the MK framework. Then we can
-        # query the MonolithicMK for the expected router logits.
-        # NOTE(dbari): Use BF16 if routing is not Deepseek, e.g. Mistral Large 3
-        self.gate.set_out_dtype(
-            torch.float32
-            if self.experts.quant_method.is_monolithic
-            and self.experts.routing_method_type == RoutingMethodType.DeepSeekV3
-            else torch.bfloat16
-        )
-
-        # Pre-cast the bias to match the gate output dtype so the
-        # conversion is not repeated on every forward pass.  All
-        # downstream references (FusedMoE, router) share the same
-        # nn.Parameter object, so mutating .data propagates everywhere.
-        # Weight loading uses copy_(), which handles the dtype conversion.
-        # Only needed on ROCm where the aiter biased_grouped_topk kernel
-        # requires the bias dtype to match the gating output dtype.
         if (
             self.is_rocm_aiter_moe_enabled
             and self.gate.e_score_correction_bias is not None
@@ -659,22 +927,12 @@ class Indexer(nn.Module):
         # NOTE: (zyongye) we use fp8 naive cache,
         #       where we store value in fp8 and scale in fp32
         #       per self.quant_block_size element
-
-        if mx_envs.VLLM_METAX_USE_FP8_SPARSE_ATTN_INDEXER:
-            self.k_cache = DeepseekV32IndexerCache(
-                head_dim=self.head_dim + self.head_dim // self.quant_block_size * 4,
-                dtype=torch.uint8,
-                prefix=f"{prefix}.k_cache",
-                cache_config=cache_config,
-            )
-        else:
-            # Use bfloat16 for keys, adjust head_dim accordingly
-            self.k_cache = DeepseekV32IndexerCache(
-                head_dim=self.head_dim,
-                dtype=torch.bfloat16,
-                prefix=f"{prefix}.k_cache",
-                cache_config=cache_config,
-            )
+        self.k_cache = DeepseekV32IndexerCache(
+            head_dim=self.head_dim + self.head_dim // self.quant_block_size * 4,
+            dtype=torch.uint8,
+            prefix=f"{prefix}.k_cache",
+            cache_config=cache_config,
+        )
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix
         from vllm.v1.attention.backends.mla.indexer import get_max_prefill_buffer_size
@@ -696,58 +954,63 @@ class Indexer(nn.Module):
     ) -> torch.Tensor:
         q, _ = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
-        q_pe, q_nope = torch.split(
-            q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
-        )
-        # Fused wk + weights_proj: one GEMM, then split
-        kw, _ = self.wk_weights_proj(hidden_states)
-        k = kw[:, : self.head_dim]
-        weights = kw[:, self.head_dim :]
 
-        k = self.k_norm(k)
-        k_pe, k_nope = torch.split(
-            k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
-        )
+        if current_platform.is_rocm():
+            # This path should works on all platform, will remove extra
+            # branches in the future
+            # Fused wk + weights_proj: one GEMM, then split
+            kw, _ = self.wk_weights_proj(hidden_states)
+            k = kw[:, : self.head_dim]
+            weights = kw[:, self.head_dim :]
 
-        q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
-        # Note: RoPE (NeoX) can introduce extra leading dimensions during compilation
-        # so we need to reshape back to token-flattened shapes
-        q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
-        k_pe = k_pe.reshape(-1, 1, self.rope_dim)
+            k = self.k_norm(k)
 
-        # `rotary_emb` is shape-preserving; `q_pe` is already
-        # [num_tokens, n_head, rope_dim].
-        q = torch.cat([q_pe, q_nope], dim=-1)
-        # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
-        k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
-
-        if mx_envs.VLLM_METAX_USE_FP8_SPARSE_ATTN_INDEXER:
-            # we only quant q here since k quant is fused with cache insertion
-            q = q.view(-1, self.head_dim)
-            q_fp8, q_scale = per_token_group_quant_fp8(
-                q,
-                self.quant_block_size,
-                column_major_scales=False,
-                use_ue8m0=self.scale_fmt is not None,
+            rotary_emb(
+                positions, q[..., : self.rope_dim], k[..., : self.rope_dim].unsqueeze(1)
             )
-            q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
-            q_scale = q_scale.view(-1, self.n_head, 1)
-
-            q_input = q_fp8
         else:
-            # bf16 for q, no scale needed
-            q = q.view(-1, self.n_head, self.head_dim)
-            q_scale = 1
+            q_pe, q_nope = torch.split(
+                q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+            )
+            # Fused wk + weights_proj: one GEMM, then split
+            kw, _ = self.wk_weights_proj(hidden_states)
+            k = kw[:, : self.head_dim]
+            weights = kw[:, self.head_dim :]
 
-            q_input = q
+            k = self.k_norm(k)
+            k_pe, k_nope = torch.split(
+                k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+            )
 
+            q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
+            # Note: RoPE (NeoX) can introduce extra leading dimensions during
+            # compilation so we need to reshape back to token-flattened shapes
+            q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
+            k_pe = k_pe.reshape(-1, 1, self.rope_dim)
+
+            # `rotary_emb` is shape-preserving; `q_pe` is already
+            # [num_tokens, n_head, rope_dim].
+            q = torch.cat([q_pe, q_nope], dim=-1)
+            # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
+            k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
+
+        # we only quant q here since k quant is fused with cache insertion
+        q = q.view(-1, self.head_dim)
+        q_fp8, q_scale = per_token_group_quant_fp8(
+            q,
+            self.quant_block_size,
+            column_major_scales=False,
+            use_ue8m0=self.scale_fmt is not None,
+        )
+        q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
+        q_scale = q_scale.view(-1, self.n_head, 1)
 
         weights = (
             weights.unsqueeze(-1) * q_scale * self.softmax_scale * self.n_head**-0.5
         )
         weights = weights.squeeze(-1)
 
-        return self.indexer_op(hidden_states, q_input, k, weights)
+        return self.indexer_op(hidden_states, q_fp8, k, weights)
 
 
 def _try_load_fp8_indexer_wk(name, tensor, buf, params_dict, loaded_params):
@@ -788,17 +1051,6 @@ def _try_load_fp8_indexer_wk(name, tensor, buf, params_dict, loaded_params):
     param.weight_loader(param, weight_bf16, 0)
     loaded_params.add(fused_name)
     return True
-
-
-def _should_skip_bf16_indexer_wk_scale(name: str) -> bool:
-    return (
-        not mx_envs.VLLM_METAX_USE_FP8_SPARSE_ATTN_INDEXER
-        and ".indexer.wk." in name
-        and (
-            name.endswith(".weight_scale")
-            or name.endswith(".weight_scale_inv")
-        )
-    )
 
 
 def _min_latency_fused_qkv_a_proj_impl(
@@ -1009,6 +1261,7 @@ class DeepseekV2MLAAttention(nn.Module):
 
         self.is_v32 = hasattr(config, "index_topk")
 
+        _skip_topk = False
         if self.is_v32:
             self.indexer_rope_emb = get_rope(
                 qk_rope_head_dim,
@@ -1026,6 +1279,21 @@ class DeepseekV2MLAAttention(nn.Module):
                 topk_indices_buffer,
                 f"{prefix}.indexer",
             )
+
+            # Enable IndexCache for DeepSeek models to reduce redundant top-k
+            # token selection computations in sparse attention.
+            use_index_cache = getattr(config, "use_index_cache", False)
+            if use_index_cache:
+                # IndexCache config
+                # Refer: https://arxiv.org/abs/2603.12201 for more details.
+                _index_topk_freq = getattr(config, "index_topk_freq", 1)
+                _index_topk_pattern = getattr(config, "index_topk_pattern", None)
+                layer_id = extract_layer_index(prefix)
+                if _index_topk_pattern is None:
+                    _skip_topk = max(layer_id - 1, 0) % _index_topk_freq != 0
+                elif 0 <= layer_id < len(_index_topk_pattern):
+                    _skip_topk = _index_topk_pattern[layer_id] == "S"
+
         else:
             self.indexer_rope_emb = None
             self.indexer = None
@@ -1158,6 +1426,12 @@ class DeepseekV2DecoderLayer(nn.Module):
         )
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
 
+        self.enable_mhc = _use_mhc(config)
+        self.n_streams = _get_num_residual_streams(config)
+        if self.enable_mhc:
+            self.attn_hc = mHCModule(config, layer_idx)
+            self.ffn_hc = mHCModule(config, layer_idx)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1165,6 +1439,68 @@ class DeepseekV2DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.enable_mhc:
+            if hidden_states.dim() == 2:
+                hidden_states = _expand_to_mhc_streams(
+                    hidden_states, self.n_streams, self.hidden_size
+                )
+            seq_len = hidden_states.shape[0]
+            batch_size = hidden_states.shape[1]
+            channels = self.hidden_size
+
+            origin_hidden_states = hidden_states
+            aggregated_hidden_states, attention_res_weights, attention_post_weights = (
+                self.attn_hc(origin_hidden_states)
+            )
+
+            hidden_states = aggregated_hidden_states.reshape(-1, channels)
+            hidden_states = self.input_layernorm(hidden_states)
+            attn_kwargs = {
+                "positions": positions,
+                "hidden_states": hidden_states,
+            }
+            if not self.use_mha:
+                attn_kwargs["llama_4_scaling"] = llama_4_scaling
+            hidden_states = self.self_attn(**attn_kwargs)
+            hidden_states = hidden_states.reshape(seq_len, batch_size, channels)
+
+            if (
+                not isinstance(self.self_attn, DeepseekAttention)
+                and hidden_states.dtype == torch.float16
+            ):
+                hidden_states *= 1.0 / self.routed_scaling_factor
+
+            hidden_states = self.attn_hc.fused_h_res_h_post_bda_inference(
+                h_res=attention_res_weights,
+                original_residual=origin_hidden_states,
+                h_post=attention_post_weights,
+                layer_output_with_bias=(hidden_states, None),
+            )
+
+            origin_hidden_states = hidden_states
+            aggregated_hidden_states, mlp_res_weights, mlp_post_weights = self.ffn_hc(
+                origin_hidden_states
+            )
+
+            hidden_states = aggregated_hidden_states.reshape(-1, channels)
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = self.mlp(hidden_states)
+            hidden_states = hidden_states.reshape(seq_len, batch_size, channels)
+
+            if (
+                isinstance(self.mlp, DeepseekV2MLP)
+                and hidden_states.dtype == torch.float16
+            ):
+                hidden_states *= 1.0 / self.routed_scaling_factor
+
+            hidden_states = self.ffn_hc.fused_h_res_h_post_bda_inference(
+                h_res=mlp_res_weights,
+                original_residual=origin_hidden_states,
+                h_post=mlp_post_weights,
+                layer_output_with_bias=(hidden_states, None),
+            )
+            return hidden_states, residual
+
         # Self Attention
         if residual is None:
             residual = hidden_states.clone()
@@ -1220,11 +1556,6 @@ class DeepseekV2Model(nn.Module):
         self.config = config
         self.device = current_platform.device_type
 
-        # -----------------------------------------
-        # Note: torch compile needs to eval the
-        #       `getattr` ahead of `forward`
-        self._llama_4_scaling_config = getattr(config, "llama_4_scaling", None)
-
         self.vocab_size = config.vocab_size
         self.is_v32 = hasattr(config, "index_topk")
         if self.is_v32:
@@ -1257,15 +1588,38 @@ class DeepseekV2Model(nn.Module):
             prefix=f"{prefix}.layers",
         )
 
+        self.enable_mhc = _use_mhc(config)
+        self.n_streams = _get_num_residual_streams(config)
+        if self.enable_mhc:
+            logger.info(
+                "DeepSeek mHC enabled with num_residual_streams=%d",
+                self.n_streams,
+            )
+        mhc_hidden_size = (
+            config.hidden_size * self.n_streams
+            if self.enable_mhc
+            else config.hidden_size
+        )
+
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"], mhc_hidden_size
         )
 
         self.aux_hidden_state_layers = tuple[int, ...]()
+
+        # Needed by load_weights
+        qk_nope_head_dim = getattr(config, "qk_nope_head_dim", 0)
+        qk_rope_head_dim = getattr(config, "qk_rope_head_dim", 0)
+        self.use_mha = config.model_type == "deepseek" or all(
+            dim == 0 for dim in (qk_nope_head_dim, qk_rope_head_dim)
+        )
+        self.num_redundant_experts = (
+            vllm_config.parallel_config.eplb_config.num_redundant_experts
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1288,21 +1642,21 @@ class DeepseekV2Model(nn.Module):
                     )
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
+            if self.enable_mhc:
+                hidden_states = _expand_to_mhc_streams(
+                    hidden_states, self.n_streams, self.config.hidden_size
+                )
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
+            if self.enable_mhc and hidden_states.dim() == 2:
+                hidden_states = hidden_states.view(
+                    hidden_states.shape[0], 1, self.n_streams * self.config.hidden_size
+                )
 
         # Compute llama 4 scaling once per forward pass if enabled
-        # -----------------------------------------------------
-        # Note: it need to be a explicit variable to make torch
-        #       compile happy, do not make it like:
-        # 
-        #           llama_4_scaling_config = getattr(config, "llama_4_scaling", None)
-        # 
-        #       torch compile might omit the default value of 
-        #       `None` at eval-time.
-        llama_4_scaling_config = self._llama_4_scaling_config
+        llama_4_scaling_config = getattr(self.config, "llama_4_scaling", None)
         llama_4_scaling: torch.Tensor | None
         if llama_4_scaling_config is not None:
             llama_4_scaling = _get_llama_4_scaling(
@@ -1327,14 +1681,285 @@ class DeepseekV2Model(nn.Module):
             )
 
         if not get_pp_group().is_last_rank:
+            if self.enable_mhc and hidden_states.dim() == 3:
+                hidden_states = hidden_states.reshape(
+                    hidden_states.shape[0], self.n_streams * self.config.hidden_size
+                )
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
 
-        hidden_states, _ = self.norm(hidden_states, residual)
+        if self.enable_mhc:
+            contract_module: mHCModule | None = None
+            if self.end_layer > self.start_layer:
+                last_layer = self.layers[self.end_layer - 1]
+                if isinstance(last_layer, DeepseekV2DecoderLayer) and last_layer.enable_mhc:
+                    contract_module = last_layer.ffn_hc
+            hidden_states = _contract_mhc_output(
+                hidden_states,
+                self.n_streams,
+                self.config.hidden_size,
+                contract_module,
+            )
+            hidden_states = self.norm(hidden_states)
+        else:
+            hidden_states, _ = self.norm(hidden_states, residual)
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        rocm_aiter_moe_shared_expert_enabled = (
+            rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
+        )
+        stacked_params_mapping = [
+            # (param_name, shard_name, shard_id)
+            ("gate_up_proj", "gate_proj", 0),
+            ("gate_up_proj", "up_proj", 1),
+        ]
+        mla_params_mapping = [
+            ("fused_qkv_a_proj", "q_a_proj", 0),
+            ("fused_qkv_a_proj", "kv_a_proj_with_mqa", 1),
+        ]
+        mha_params_mapping = [
+            ("qkv_proj", "q_proj", "q"),
+            ("qkv_proj", "k_proj", "k"),
+            ("qkv_proj", "v_proj", "v"),
+        ]
+        # Fused indexer wk + weights_proj (shard 0 = wk, shard 1 = weights_proj)
+        _pending_wk_fp8: dict = {}  # When WK is in FP8, we dequant to BF16 for fusion
+        indexer_fused_mapping = [
+            ("wk_weights_proj", "wk", 0),
+            ("wk_weights_proj", "weights_proj", 1),
+        ]
+        stacked_params_mapping.extend(indexer_fused_mapping)
+
+        if self.use_mha:
+            stacked_params_mapping.extend(mha_params_mapping)
+        else:
+            stacked_params_mapping.extend(mla_params_mapping)
+
+        # Params for weights, fp8 weight scales, fp8 activation scales
+        # (param_name, weight_name, expert_id, shard_id)
+        expert_params_mapping = fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="gate_proj",
+            ckpt_down_proj_name="down_proj",
+            ckpt_up_proj_name="up_proj",
+            num_experts=self.config.n_routed_experts
+            + (
+                self.config.n_shared_experts
+                if rocm_aiter_moe_shared_expert_enabled
+                else 0
+            ),
+            num_redundant_experts=self.num_redundant_experts,
+        )
+
+        params_dict = dict(self.named_parameters())
+        loaded_params: set[str] = set()
+        num_streams = _get_num_residual_streams(self.config)
+        for name, loaded_weight in weights:
+            if "rotary_emb.inv_freq" in name:
+                continue
+
+            name = _normalize_weight_name(name)
+
+            if _is_mhc_weight(name):
+                if name.endswith((".bias_pre", ".bias_post", ".bias_res")):
+                    fused_name = name.rsplit(".", 1)[0] + ".bias"
+                    if fused_name in params_dict:
+                        if not is_pp_missing_parameter(fused_name, self):
+                            _load_mhc_split_bias(
+                                name,
+                                loaded_weight,
+                                params_dict[fused_name],
+                                num_streams,
+                            )
+                            loaded_params.add(fused_name)
+                    continue
+
+                resolved = _resolve_mhc_param_name(name, params_dict)
+                if resolved is not None:
+                    if not is_pp_missing_parameter(resolved, self):
+                        param = params_dict[resolved]
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, loaded_weight)
+                        loaded_params.add(resolved)
+                    continue
+
+            spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
+            if spec_layer is not None:
+                continue  # skip spec decode layers for main model
+
+            is_fusion_moe_shared_experts_layer = (
+                rocm_aiter_moe_shared_expert_enabled and ("mlp.shared_experts" in name)
+            )
+
+            if _try_load_fp8_indexer_wk(
+                name, loaded_weight, _pending_wk_fp8, params_dict, loaded_params
+            ):
+                continue
+
+            for param_name, weight_name, shard_id in stacked_params_mapping:
+                # Skip non-stacked layers and experts (experts handled below).
+                if weight_name not in name:
+                    continue
+                # We have mlp.experts[0].gate_proj in the checkpoint.
+                # Since we handle the experts below in expert_params_mapping,
+                # we need to skip here BEFORE we update the name, otherwise
+                # name will be updated to mlp.experts[0].gate_up_proj, which
+                # will then be updated below in expert_params_mapping
+                # for mlp.experts[0].gate_gate_up_proj, which breaks load.
+                if ("mlp.experts." in name) and name not in params_dict:
+                    continue
+                if is_fusion_moe_shared_experts_layer:
+                    continue
+                name_mapped = name.replace(weight_name, param_name)
+
+                # QKV fusion is optional, fall back to normal
+                # weight loading if it's not enabled
+                # if go with fusion option, then update name
+                if (
+                    param_name == "fused_qkv_a_proj"
+                ) and name_mapped not in params_dict:
+                    continue
+                else:
+                    name = name_mapped
+                # Skip loading extra bias for GPTQ models.
+                if name.endswith(".bias") and name not in params_dict:
+                    continue
+
+                if is_pp_missing_parameter(name, self):
+                    continue
+
+                if name not in params_dict:
+                    break
+
+                param = params_dict[name]
+                weight_loader = param.weight_loader
+                weight_loader(param, loaded_weight, shard_id)
+                break
+            else:
+                is_expert_weight = False
+
+                # Special handling: when AITER fusion_shared_experts is enabled,
+                # checkpoints may provide a single widened shared_experts tensor
+                # without explicit expert indices
+                # (e.g. ...mlp.shared_experts.gate_proj.weight).
+                # For models with multiple shared experts, split that tensor
+                # evenly into per-shared-expert slices and load them into
+                # appended expert slots mlp.experts.{n_routed_experts + j}.*
+                # accordingly.
+                num_chunks = 1
+                if is_fusion_moe_shared_experts_layer:
+                    num_chunks = getattr(self.config, "n_shared_experts", 1) or 1
+                    # Determine split axis based on op type
+                    # gate/up: ColumnParallel → split along dim 0
+                    # down: RowParallel → split along dim 1
+                    split_dim = (
+                        1
+                        if ("down_proj.weight" in name and loaded_weight.ndim > 1)
+                        else 0
+                    )
+                    total = loaded_weight.shape[split_dim]
+                    assert total % num_chunks == 0, (
+                        f"Shared expert weight dim {total} "
+                        f"not divisible by num_chunks {num_chunks}"
+                    )
+                    chunk_size = total // num_chunks
+
+                for j in range(num_chunks):
+                    chunk_name = name
+                    weight_to_load = loaded_weight
+
+                    if is_fusion_moe_shared_experts_layer:
+                        chunk_slice = slice(j * chunk_size, (j + 1) * chunk_size)
+                        if loaded_weight.ndim == 1:
+                            weight_to_load = loaded_weight[chunk_slice]
+                        elif split_dim == 0:
+                            weight_to_load = loaded_weight[chunk_slice, :]
+                        else:
+                            weight_to_load = loaded_weight[:, chunk_slice]
+                        # Synthesize an expert-style name so expert mapping
+                        # can route it
+                        chunk_name = name.replace(
+                            "mlp.shared_experts",
+                            f"mlp.experts.{self.config.n_routed_experts + j}",
+                        )
+
+                    # Use expert_params_mapping to locate the destination
+                    # param and delegate to its expert-aware weight_loader
+                    # with expert_id.
+                    for mapping in expert_params_mapping:
+                        param_name, weight_name, expert_id, shard_id = mapping
+                        if weight_name not in chunk_name:
+                            continue
+
+                        # Anyway, this is an expert weight and should not be
+                        # attempted to load as other weights later
+                        is_expert_weight = True
+
+                        # Do not modify `name` since the loop may continue here
+                        # Instead, create a new variable
+                        name_mapped = chunk_name.replace(weight_name, param_name)
+
+                        if is_pp_missing_parameter(name_mapped, self):
+                            continue
+
+                        param = params_dict[name_mapped]
+                        # We should ask the weight loader to return success or
+                        # not here since otherwise we may skip experts with
+                        # other available replicas.
+                        weight_loader = typing.cast(
+                            Callable[..., bool], param.weight_loader
+                        )
+                        success = weight_loader(
+                            param,
+                            weight_to_load,
+                            name_mapped,
+                            shard_id=shard_id,
+                            expert_id=expert_id,
+                            return_success=True,
+                        )
+                        if success:
+                            if not is_fusion_moe_shared_experts_layer:
+                                name = name_mapped
+                            else:
+                                loaded_params.add(name_mapped)
+                            break
+                    else:
+                        if is_expert_weight:
+                            # We've checked that this is an expert weight
+                            # However it's not mapped locally to this rank
+                            # So we simply skip it
+                            continue
+
+                        # Skip loading extra bias for GPTQ models.
+                        if name.endswith(".bias") and name not in params_dict:
+                            continue
+
+                        # Remapping the name of FP8 kv-scale.
+                        name = maybe_remap_kv_scale_name(name, params_dict)
+                        if name is None:
+                            continue
+
+                        if is_pp_missing_parameter(name, self):
+                            continue
+
+                        if name not in params_dict:
+                            continue
+
+                        param = params_dict[name]
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, loaded_weight)
+            if name is not None and not is_fusion_moe_shared_experts_layer:
+                loaded_params.add(name)
+
+        return loaded_params
 
 
 class DeepseekV2MixtureOfExperts(MixtureOfExperts):
@@ -1505,226 +2130,8 @@ class DeepseekV2ForCausalLM(
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        rocm_aiter_moe_shared_expert_enabled = (
-            rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
-        )
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
-        mla_params_mapping = [
-            ("fused_qkv_a_proj", "q_a_proj", 0),
-            ("fused_qkv_a_proj", "kv_a_proj_with_mqa", 1),
-        ]
-        mha_params_mapping = [
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-        ]
-        # Fused indexer wk + weights_proj (shard 0 = wk, shard 1 = weights_proj)
-        _pending_wk_fp8: dict = {}  # When WK is in FP8, we dequant to BF16 for fusion
-        indexer_fused_mapping = [
-            ("wk_weights_proj", "wk", 0),
-            ("wk_weights_proj", "weights_proj", 1),
-        ]
-        stacked_params_mapping.extend(indexer_fused_mapping)
-
-        if self.use_mha:
-            stacked_params_mapping.extend(mha_params_mapping)
-        else:
-            stacked_params_mapping.extend(mla_params_mapping)
-
-        # Params for weights, fp8 weight scales, fp8 activation scales
-        # (param_name, weight_name, expert_id, shard_id)
-        expert_params_mapping = fused_moe_make_expert_params_mapping(
-            self,
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=self.config.n_routed_experts
-            + (
-                self.config.n_shared_experts
-                if rocm_aiter_moe_shared_expert_enabled
-                else 0
-            ),
-            num_redundant_experts=self.num_redundant_experts,
-        )
-
-        params_dict = dict(self.named_parameters())
-        loaded_params: set[str] = set()
-        for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-
-            spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
-            if spec_layer is not None:
-                continue  # skip spec decode layers for main model
-
-            is_fusion_moe_shared_experts_layer = (
-                rocm_aiter_moe_shared_expert_enabled and ("mlp.shared_experts" in name)
-            )
-
-            if _should_skip_bf16_indexer_wk_scale(name):
-                continue
-
-            if _try_load_fp8_indexer_wk(
-                name, loaded_weight, _pending_wk_fp8, params_dict, loaded_params
-            ):
-                continue
-
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                # Skip non-stacked layers and experts (experts handled below).
-                if weight_name not in name:
-                    continue
-                # We have mlp.experts[0].gate_proj in the checkpoint.
-                # Since we handle the experts below in expert_params_mapping,
-                # we need to skip here BEFORE we update the name, otherwise
-                # name will be updated to mlp.experts[0].gate_up_proj, which
-                # will then be updated below in expert_params_mapping
-                # for mlp.experts[0].gate_gate_up_proj, which breaks load.
-                if ("mlp.experts." in name) and name not in params_dict:
-                    continue
-                if is_fusion_moe_shared_experts_layer:
-                    continue
-                name_mapped = name.replace(weight_name, param_name)
-
-                # QKV fusion is optional, fall back to normal
-                # weight loading if it's not enabled
-                # if go with fusion option, then update name
-                if (
-                    param_name == "fused_qkv_a_proj"
-                ) and name_mapped not in params_dict:
-                    continue
-                else:
-                    name = name_mapped
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-
-                if is_pp_missing_parameter(name, self):
-                    continue
-
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                is_expert_weight = False
-
-                # Special handling: when AITER fusion_shared_experts is enabled,
-                # checkpoints may provide a single widened shared_experts tensor
-                # without explicit expert indices
-                # (e.g. ...mlp.shared_experts.gate_proj.weight).
-                # For models with multiple shared experts, split that tensor
-                # evenly into per-shared-expert slices and load them into
-                # appended expert slots mlp.experts.{n_routed_experts + j}.*
-                # accordingly.
-                num_chunks = 1
-                if is_fusion_moe_shared_experts_layer:
-                    num_chunks = getattr(self.config, "n_shared_experts", 1) or 1
-                    # Determine split axis based on op type
-                    # gate/up: ColumnParallel → split along dim 0
-                    # down: RowParallel → split along dim 1
-                    split_dim = (
-                        1
-                        if ("down_proj.weight" in name and loaded_weight.ndim > 1)
-                        else 0
-                    )
-                    total = loaded_weight.shape[split_dim]
-                    assert total % num_chunks == 0, (
-                        f"Shared expert weight dim {total} "
-                        f"not divisible by num_chunks {num_chunks}"
-                    )
-                    chunk_size = total // num_chunks
-
-                for j in range(num_chunks):
-                    chunk_name = name
-                    weight_to_load = loaded_weight
-
-                    if is_fusion_moe_shared_experts_layer:
-                        chunk_slice = slice(j * chunk_size, (j + 1) * chunk_size)
-                        if loaded_weight.ndim == 1:
-                            weight_to_load = loaded_weight[chunk_slice]
-                        elif split_dim == 0:
-                            weight_to_load = loaded_weight[chunk_slice, :]
-                        else:
-                            weight_to_load = loaded_weight[:, chunk_slice]
-                        # Synthesize an expert-style name so expert mapping
-                        # can route it
-                        chunk_name = name.replace(
-                            "mlp.shared_experts",
-                            f"mlp.experts.{self.config.n_routed_experts + j}",
-                        )
-
-                    # Use expert_params_mapping to locate the destination
-                    # param and delegate to its expert-aware weight_loader
-                    # with expert_id.
-                    for mapping in expert_params_mapping:
-                        param_name, weight_name, expert_id, shard_id = mapping
-                        if weight_name not in chunk_name:
-                            continue
-
-                        # Anyway, this is an expert weight and should not be
-                        # attempted to load as other weights later
-                        is_expert_weight = True
-
-                        # Do not modify `name` since the loop may continue here
-                        # Instead, create a new variable
-                        name_mapped = chunk_name.replace(weight_name, param_name)
-
-                        if is_pp_missing_parameter(name_mapped, self):
-                            continue
-
-                        param = params_dict[name_mapped]
-                        # We should ask the weight loader to return success or
-                        # not here since otherwise we may skip experts with
-                        # other available replicas.
-                        weight_loader = typing.cast(
-                            Callable[..., bool], param.weight_loader
-                        )
-                        success = weight_loader(
-                            param,
-                            weight_to_load,
-                            name_mapped,
-                            shard_id=shard_id,
-                            expert_id=expert_id,
-                            return_success=True,
-                        )
-                        if success:
-                            if not is_fusion_moe_shared_experts_layer:
-                                name = name_mapped
-                            else:
-                                loaded_params.add(name_mapped)
-                            break
-                    else:
-                        if is_expert_weight:
-                            # We've checked that this is an expert weight
-                            # However it's not mapped locally to this rank
-                            # So we simply skip it
-                            continue
-
-                        # Skip loading extra bias for GPTQ models.
-                        if name.endswith(".bias") and name not in params_dict:
-                            continue
-
-                        # Remapping the name of FP8 kv-scale.
-                        name = maybe_remap_kv_scale_name(name, params_dict)
-                        if name is None:
-                            continue
-
-                        if is_pp_missing_parameter(name, self):
-                            continue
-
-                        param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, loaded_weight)
-            if name is not None and not is_fusion_moe_shared_experts_layer:
-                loaded_params.add(name)
-
-        return loaded_params
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights)
 
 
 class DeepseekForCausalLM(DeepseekV2ForCausalLM):
@@ -1750,6 +2157,8 @@ def get_spec_layer_idx_from_weight_name(
     ):
         layer_idx = config.num_hidden_layers
         for i in range(config.num_nextn_predict_layers):
-            if weight_name.startswith(f"model.layers.{layer_idx + i}."):
+            if weight_name.startswith(
+                f"model.layers.{layer_idx + i}."
+            ) or weight_name.startswith(f"layers.{layer_idx + i}."):
                 return layer_idx + i
     return None
