@@ -9,25 +9,18 @@
 
 import vllm
 from vllm.logger import init_logger
-from vllm.utils.mem_utils import format_gib
 from vllm.tracing import instrument
-from vllm.utils.torch_utils import is_quantized_kv_cache
 
 logger = init_logger(__name__)
 
 from contextlib import AbstractContextManager, nullcontext
-from vllm.utils.mem_constants import GiB_bytes
 
 import torch
-
-# from vllm.v1.worker import worker_base
-from vllm.v1.worker.gpu_worker import Worker
-from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.distributed.kv_transfer import ensure_kv_transfer_initialized
 
 
 def sleep(self, level: int = 1) -> None:
     from vllm_metax.device_allocator.cumem import CuMemAllocator
+    from vllm.utils.mem_utils import format_gib
 
     free_bytes_before_sleep = torch.cuda.mem_get_info()[0]
 
@@ -53,6 +46,7 @@ def sleep(self, level: int = 1) -> None:
 
 def wake_up(self, tags: list[str] | None = None) -> None:
     from vllm_metax.device_allocator.cumem import CuMemAllocator
+    from vllm.utils.torch_utils import is_quantized_kv_cache
 
     allocator = CuMemAllocator.get_instance()
     allocator.wake_up(tags)
@@ -91,8 +85,9 @@ def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
 
 
 @instrument(span_name="Allocate KV cache")
-def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+def initialize_from_config(self, kv_cache_config: "KVCacheConfig") -> None:
     """Allocate GPU KV cache with the specified kv_cache_config."""
+    from vllm.distributed.kv_transfer import ensure_kv_transfer_initialized
 
     # Update local config with adjusted num blocks after profiling,
     # so that it's available to the warmup stage.
@@ -126,7 +121,16 @@ def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         self.model_runner._init_kv_zero_meta()
 
 
-Worker.sleep = sleep
-Worker.wake_up = wake_up
-Worker._maybe_get_memory_pool_context = _maybe_get_memory_pool_context
-Worker.initialize_from_config = initialize_from_config
+def _apply_patches():
+    from vllm.v1.worker.gpu_worker import Worker
+
+    Worker.sleep = sleep
+    Worker.wake_up = wake_up
+    Worker._maybe_get_memory_pool_context = _maybe_get_memory_pool_context
+    Worker.initialize_from_config = initialize_from_config
+
+
+try:
+    _apply_patches()
+except ImportError:
+    logger.debug("Deferring device_allocator patches (likely in inspection subprocess)")
