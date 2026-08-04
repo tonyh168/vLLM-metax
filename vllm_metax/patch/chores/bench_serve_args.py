@@ -29,16 +29,16 @@ import argparse
 import json
 import uuid
 
-from vllm.benchmarks.datasets import add_dataset_parser
-
-from vllm.benchmarks.lib.endpoint_request_func import (
-    ASYNC_REQUEST_FUNCS,
-)
-
 
 # -----------------------
 # Diff from vllm.benchmarks.serve.add_cli_args
 def add_cli_args(parser: argparse.ArgumentParser):
+    # Lazy import to avoid import errors on Ray workers
+    from vllm.benchmarks.datasets import add_dataset_parser
+    from vllm.benchmarks.lib.endpoint_request_func import (
+        ASYNC_REQUEST_FUNCS,
+    )
+
     add_dataset_parser(parser)
     parser.add_argument(
         "--label",
