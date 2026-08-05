@@ -429,6 +429,8 @@ def add_cli_args(parser: argparse.ArgumentParser):
     )
 
 
-import vllm.entrypoints.cli.benchmark.serve as cli_serve
-
-cli_serve.add_cli_args = add_cli_args
+try:
+    import vllm.entrypoints.cli.benchmark.serve as cli_serve
+    cli_serve.add_cli_args = add_cli_args
+except (ImportError, ModuleNotFoundError):
+    pass
